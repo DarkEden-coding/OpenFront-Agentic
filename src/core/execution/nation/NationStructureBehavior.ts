@@ -16,7 +16,7 @@ import { PseudoRandom } from "../../PseudoRandom";
 import { assertNever } from "../../Util";
 import { ConstructionExecution } from "../ConstructionExecution";
 import { UpgradeStructureExecution } from "../UpgradeStructureExecution";
-import { closestTile, closestTwoTiles } from "../Util";
+import { closestTile } from "../Util";
 import { randTerritoryTileArray } from "./NationUtils";
 
 /**
@@ -256,7 +256,8 @@ export class NationStructureBehavior {
   private getAttackFrontTiles(landAttacks: Attack[]): TileRef[] {
     const game = this.game;
     const player = this.player;
-    const attackerSet = new Set(landAttacks.map((a) => a.attacker()));
+    const attackerSet = new Set<Player>();
+    for (const attack of landAttacks) attackerSet.add(attack.attacker());
     if (attackerSet.size === 0) return [];
 
     // Set.forEach + a reused neighbor buffer: border sets are huge, and
@@ -335,9 +336,10 @@ export class NationStructureBehavior {
     // Spread: prefer front tiles far from existing defense posts so successive
     // posts don't cluster at the same spot along the attack line.
     const spreadRangeSquared = (borderSpacing * 1.5) ** 2;
-    const existingDPTiles = player
-      .units(UnitType.DefensePost)
-      .map((u) => u.tile());
+    const existingDPTiles: TileRef[] = [];
+    for (const unit of player.units(UnitType.DefensePost)) {
+      existingDPTiles.push(unit.tile());
+    }
 
     let anchors: TileRef[];
     if (existingDPTiles.length > 0) {
@@ -850,42 +852,48 @@ export class NationStructureBehavior {
   /** Samples shore tiles adjacent to water reachable by another player (=> trading possible) */
   private randCoastalTileArray(numTiles: number): TileRef[] {
     const shared = this._sharedWaterComponents;
-    const tiles = Array.from(this.player.borderTiles()).filter((t) => {
-      if (!this.game.isShore(t)) return false;
-      if (shared === null) return false;
-      for (const neighbor of this.game.neighbors(t)) {
+    if (shared === null) return [];
+
+    const tiles: TileRef[] = [];
+    const neighbors = NEIGHBOR_SCRATCH;
+    const { difficulty } = this.game.config().gameConfig();
+    this.player.borderTiles().forEach((tile) => {
+      if (!this.game.isShore(tile)) return;
+      const count = this.game.neighbors4(tile, neighbors);
+      for (let i = 0; i < count; i++) {
+        const neighbor = neighbors[i];
         if (!this.game.isWater(neighbor)) continue;
         // Ocean is always considered shared, so any ocean neighbor makes the
         // tile a valid port site — skip the component lookup.
-        if (this.game.isOcean(neighbor)) return true;
+        if (this.game.isOcean(neighbor)) {
+          tiles.push(tile);
+          return;
+        }
         const comp = this.game.getWaterComponent(neighbor);
         if (comp === null || !shared.has(comp)) continue;
         // Skip tiny lakes that are too small for meaningful port use (not on Easy).
-        const { difficulty } = this.game.config().gameConfig();
         if (difficulty !== Difficulty.Easy) {
           const size = this.game.getWaterComponentSize(neighbor);
           if (size !== null && size < MIN_PORT_WATER_COMPONENT_SIZE) continue;
         }
-        return true;
+        tiles.push(tile);
+        return;
       }
-      return false;
     });
-    return Array.from(this.arraySampler(tiles, numTiles));
+    return this.arraySampler(tiles, numTiles);
   }
 
-  private *arraySampler<T>(a: T[], sampleSize: number): Generator<T> {
-    if (a.length <= sampleSize) {
-      // Return all elements
-      yield* a;
-    } else {
-      // Sample `sampleSize` elements
-      const remaining = new Set<T>(a);
-      while (sampleSize--) {
-        const t = this.random.randFromSet(remaining);
-        remaining.delete(t);
-        yield t;
-      }
+  private arraySampler<T>(a: T[], sampleSize: number): T[] {
+    if (a.length <= sampleSize) return a;
+
+    const result: T[] = [];
+    const remaining = new Set<T>(a);
+    while (sampleSize--) {
+      const t = this.random.randFromSet(remaining);
+      remaining.delete(t);
+      result.push(t);
     }
+    return result;
   }
 
   private structureSpawnTileValue(
@@ -915,6 +923,8 @@ export class NationStructureBehavior {
     const game = this.game;
     const borderTiles = this.player.borderTiles();
     const otherUnits = this.player.units(UnitType.MissileSilo);
+    const otherTiles = new Set<TileRef>();
+    for (const unit of otherUnits) otherTiles.add(unit.tile());
     const { borderSpacing, structureSpacing } = this.spacingConstants();
 
     return (tile) => {
@@ -927,13 +937,11 @@ export class NationStructureBehavior {
       const [, closestBorderDist] = closestTile(game, borderTiles, tile);
       w += Math.min(closestBorderDist, borderSpacing);
 
-      // Prefer to be away from other structures of the same type
-      const otherTiles: Set<TileRef> = new Set(otherUnits.map((u) => u.tile()));
-      otherTiles.delete(tile);
-      const closestOther = closestTwoTiles(game, otherTiles, [tile]);
-      if (closestOther !== null) {
-        const d = game.manhattanDist(closestOther.x, tile);
-        w += Math.min(d, structureSpacing);
+      // Prefer to be away from other structures of the same type.
+      // A candidate at an existing tile naturally has distance zero.
+      const [, closestOtherDist] = closestTile(game, otherTiles, tile);
+      if (closestOtherDist !== Infinity) {
+        w += Math.min(closestOtherDist, structureSpacing);
       }
 
       return w;
@@ -947,13 +955,13 @@ export class NationStructureBehavior {
   private portValue(): (tile: TileRef) => number {
     const game = this.game;
     const otherUnits = this.player.units(UnitType.Port);
+    const otherTiles = new Set<TileRef>();
+    for (const unit of otherUnits) otherTiles.add(unit.tile());
 
     return (tile) => {
       let w = 0;
 
       // Prefer to be as far as possible from other ports
-      const otherTiles: Set<TileRef> = new Set(otherUnits.map((u) => u.tile()));
-      otherTiles.delete(tile);
       const [, closestOtherDist] = closestTile(game, otherTiles, tile);
       w += closestOtherDist;
 
@@ -975,6 +983,8 @@ export class NationStructureBehavior {
     const player = this.player;
     const borderTiles = this.player.borderTiles();
     const otherUnits = player.units(UnitType.Factory);
+    const otherTiles = new Set<TileRef>();
+    for (const unit of otherUnits) otherTiles.add(unit.tile());
     const { borderSpacing, structureSpacing } = this.spacingConstants();
     const stationRange = game.config().trainStationMaxRange();
     const stationRangeSquared = stationRange * stationRange;
@@ -987,9 +997,8 @@ export class NationStructureBehavior {
     const minRangeSquared = game.config().trainStationMinRange() ** 2;
 
     // Cross-type spacing: prefer to be away from cities.
-    const cityTiles: Set<TileRef> = new Set(
-      player.units(UnitType.City).map((u) => u.tile()),
-    );
+    const cityTiles = new Set<TileRef>();
+    for (const unit of player.units(UnitType.City)) cityTiles.add(unit.tile());
 
     return (tile) => {
       let w = 0;
@@ -1002,19 +1011,15 @@ export class NationStructureBehavior {
       w += Math.min(closestBorderDist, borderSpacing);
 
       // Prefer to be away from other factories
-      const otherTiles: Set<TileRef> = new Set(otherUnits.map((u) => u.tile()));
-      otherTiles.delete(tile);
-      const closestOther = closestTwoTiles(game, otherTiles, [tile]);
-      if (closestOther !== null) {
-        const d = game.manhattanDist(closestOther.x, tile);
-        w += Math.min(d, stationRange);
+      const [, closestOtherDist] = closestTile(game, otherTiles, tile);
+      if (closestOtherDist !== Infinity) {
+        w += Math.min(closestOtherDist, stationRange);
       }
 
       // Prefer to be away from cities (cross-type spacing)
-      const closestCity = closestTwoTiles(game, cityTiles, [tile]);
-      if (closestCity !== null) {
-        const d = game.manhattanDist(closestCity.x, tile);
-        w += Math.min(d, structureSpacing);
+      const [, closestCityDist] = closestTile(game, cityTiles, tile);
+      if (closestCityDist !== Infinity) {
+        w += Math.min(closestCityDist, structureSpacing);
       }
 
       if (!useConnectionScore) {
@@ -1192,6 +1197,8 @@ export class NationStructureBehavior {
     const player = this.player;
     const borderTiles = player.borderTiles();
     const otherUnits = player.units(UnitType.City);
+    const otherTiles = new Set<TileRef>();
+    for (const unit of otherUnits) otherTiles.add(unit.tile());
     const { borderSpacing, structureSpacing } = this.spacingConstants();
     const stationRange = game.config().trainStationMaxRange();
     const stationRangeSquared = stationRange * stationRange;
@@ -1204,9 +1211,9 @@ export class NationStructureBehavior {
     const minRangeSquared = game.config().trainStationMinRange() ** 2;
 
     // Cross-type spacing: prefer to be away from factories.
-    const factoryTiles: Set<TileRef> = new Set(
-      player.units(UnitType.Factory).map((u) => u.tile()),
-    );
+    const factoryTiles = new Set<TileRef>();
+    for (const unit of player.units(UnitType.Factory))
+      factoryTiles.add(unit.tile());
 
     return (tile) => {
       let w = 0;
@@ -1216,19 +1223,15 @@ export class NationStructureBehavior {
       const [, closestBorderDist] = closestTile(game, borderTiles, tile);
       w += Math.min(closestBorderDist, borderSpacing);
 
-      const otherTiles: Set<TileRef> = new Set(otherUnits.map((u) => u.tile()));
-      otherTiles.delete(tile);
-      const closestOther = closestTwoTiles(game, otherTiles, [tile]);
-      if (closestOther !== null) {
-        const d = game.manhattanDist(closestOther.x, tile);
-        w += Math.min(d, structureSpacing);
+      const [, closestOtherDist] = closestTile(game, otherTiles, tile);
+      if (closestOtherDist !== Infinity) {
+        w += Math.min(closestOtherDist, structureSpacing);
       }
 
       // Prefer to be away from factories (cross-type spacing)
-      const closestFactory = closestTwoTiles(game, factoryTiles, [tile]);
-      if (closestFactory !== null) {
-        const d = game.manhattanDist(closestFactory.x, tile);
-        w += Math.min(d, structureSpacing);
+      const [, closestFactoryDist] = closestTile(game, factoryTiles, tile);
+      if (closestFactoryDist !== Infinity) {
+        w += Math.min(closestFactoryDist, structureSpacing);
       }
 
       if (!useConnectionScore) {
@@ -1257,6 +1260,8 @@ export class NationStructureBehavior {
     const player = this.player;
     const borderTiles = player.borderTiles();
     const otherUnits = player.units(UnitType.SAMLauncher);
+    const otherTiles = new Set<TileRef>();
+    for (const unit of otherUnits) otherTiles.add(unit.tile());
     const { borderSpacing, structureSpacing } = this.spacingConstants();
 
     const { difficulty } = game.config().gameConfig();
@@ -1307,19 +1312,13 @@ export class NationStructureBehavior {
       w += game.magnitude(tile);
 
       // Prefer to be away from the border
-      const closestBorder = closestTwoTiles(game, borderTiles, [tile]);
-      if (closestBorder !== null) {
-        const d = game.manhattanDist(closestBorder.x, tile);
-        w += Math.min(d, borderSpacing);
-      }
+      const [, closestBorderDist] = closestTile(game, borderTiles, tile);
+      w += Math.min(closestBorderDist, borderSpacing);
 
       // Prefer to be away from other structures of the same type
-      const otherTiles: Set<TileRef> = new Set(otherUnits.map((u) => u.tile()));
-      otherTiles.delete(tile);
-      const closestOther = closestTwoTiles(game, otherTiles, [tile]);
-      if (closestOther !== null) {
-        const d = game.manhattanDist(closestOther.x, tile);
-        w += Math.min(d, structureSpacing);
+      const [, closestOtherDist] = closestTile(game, otherTiles, tile);
+      if (closestOtherDist !== Infinity) {
+        w += Math.min(closestOtherDist, structureSpacing);
       }
 
       // Prefer to be in range of other structures (skip on easy difficulty)

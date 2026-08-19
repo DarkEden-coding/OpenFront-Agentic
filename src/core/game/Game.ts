@@ -781,6 +781,8 @@ export interface Game extends GameMap {
   inSpawnPhase(): boolean;
   endSpawnPhase(): void;
   executeNextTick(): GameUpdates;
+  /** Clears tick output when no client consumes it, without packing payloads. */
+  discardPendingUpdates(): void;
   drainPackedTileUpdates(): Uint32Array;
   recordMotionPlan(record: MotionPlanRecord): void;
   drainPackedMotionPlans(): Uint32Array | null;

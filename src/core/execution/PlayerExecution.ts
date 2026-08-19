@@ -283,13 +283,33 @@ export class PlayerExecution implements Execution {
       return;
     }
 
-    const tiles = this.floodFillWithGen(
-      this.bumpGeneration(),
-      this.traversalState().visited,
-      [firstTile],
-      (tile, cb) => this.mg.forEachNeighbor(tile, cb),
-      (tile) => this.mg.ownerID(tile) === this.player.smallID(),
-    );
+    // Collect the owned component directly. Using map state here avoids the
+    // generic flood-fill callbacks (and their closure calls) in this hot path.
+    const state = this.traversalState();
+    const generation = bumpTraversalGeneration(state);
+    const visited = state.visited;
+    const stack = state.stack;
+    const tiles: TileRef[] = [firstTile];
+    const mySmallID = this.player.smallID();
+    stack.length = 0;
+    visited[firstTile] = generation;
+    stack.push(firstTile);
+    while (stack.length > 0) {
+      const tile = stack.pop()!;
+      const count = this.map.neighbors4(tile, this.nbuf);
+      for (let i = 0; i < count; i++) {
+        const neighbor = this.nbuf[i];
+        if (
+          visited[neighbor] === generation ||
+          this.map.ownerID(neighbor) !== mySmallID
+        ) {
+          continue;
+        }
+        visited[neighbor] = generation;
+        tiles.push(neighbor);
+        stack.push(neighbor);
+      }
+    }
 
     if (this.player.numTilesOwned() === tiles.length) {
       this.mg.conquerPlayer(capturing, this.player);
@@ -398,27 +418,53 @@ export class PlayerExecution implements Execution {
     const borderTiles = this.player.borderTiles();
     if (borderTiles.size === 0) return [];
 
+    const map = this.map;
+    const width = map.width();
+    const height = map.height();
+    const mySmallID = this.player.smallID();
     const state = this.traversalState();
-    const currentGen = this.bumpGeneration();
+    const currentGen = bumpTraversalGeneration(state);
     const visited = state.visited;
-
+    const stack = state.stack;
     const clusters: TileRef[][] = [];
 
-    // Set.forEach instead of for..of: iterating a large Set allocates an
-    // iterator-result object per element, and border sets can be huge.
-    const neighborFn = (tile: TileRef, cb: (neighbor: TileRef) => void) =>
-      this.mg.forEachNeighborWithDiag(tile, cb);
-    const includeFn = (tile: TileRef) => borderTiles.has(tile);
+    // The border set is maintained from map owner state by GameImpl. During
+    // this calculation ownership cannot change, so checking owner + isBorder
+    // is equivalent to TileSet.has without paying for a hash lookup for every
+    // diagonal neighbor. Keep the established dx-major marking order.
     borderTiles.forEach((startTile) => {
       if (visited[startTile] === currentGen) return;
 
-      const cluster = this.floodFillWithGen(
-        currentGen,
-        visited,
-        [startTile],
-        neighborFn,
-        includeFn,
-      );
+      const cluster: TileRef[] = [startTile];
+      visited[startTile] = currentGen;
+      stack.length = 0;
+      stack.push(startTile);
+
+      while (stack.length > 0) {
+        const tile = stack.pop()!;
+        const x = tile % width;
+        const y = (tile / width) | 0;
+        for (let dx = -1; dx <= 1; dx++) {
+          const nx = x + dx;
+          if (nx < 0 || nx >= width) continue;
+          for (let dy = -1; dy <= 1; dy++) {
+            if (dx === 0 && dy === 0) continue;
+            const ny = y + dy;
+            if (ny < 0 || ny >= height) continue;
+            const neighbor = ny * width + nx;
+            if (
+              visited[neighbor] === currentGen ||
+              map.ownerID(neighbor) !== mySmallID ||
+              !map.isBorder(neighbor)
+            ) {
+              continue;
+            }
+            visited[neighbor] = currentGen;
+            cluster.push(neighbor);
+            stack.push(neighbor);
+          }
+        }
+      }
       clusters.push(cluster);
     });
     return clusters;
@@ -437,52 +483,6 @@ export class PlayerExecution implements Execution {
 
   private traversalState(): TileTraversalScratch {
     return tileTraversalScratch(this.mg);
-  }
-
-  private bumpGeneration(): number {
-    return bumpTraversalGeneration(this.traversalState());
-  }
-
-  private floodFillWithGen(
-    currentGen: number,
-    visited: Uint32Array,
-    startTiles: TileRef[],
-    neighborFn: (tile: TileRef, callback: (neighbor: TileRef) => void) => void,
-    includeFn: (tile: TileRef) => boolean,
-  ): TileRef[] {
-    // The visited generation array already deduplicates, so the result can be
-    // a plain array (in mark order) — far cheaper than a Set of the same
-    // size. The DFS stack is reused across fills via the traversal state.
-    const result: TileRef[] = [];
-    const stack = this.traversalState().stack;
-    stack.length = 0;
-
-    for (const start of startTiles) {
-      if (visited[start] === currentGen) continue;
-      if (!includeFn(start)) continue;
-      visited[start] = currentGen;
-      result.push(start);
-      stack.push(start);
-    }
-
-    const visit = (neighbor: TileRef) => {
-      if (visited[neighbor] === currentGen) {
-        return;
-      }
-      if (!includeFn(neighbor)) {
-        return;
-      }
-      visited[neighbor] = currentGen;
-      result.push(neighbor);
-      stack.push(neighbor);
-    };
-
-    while (stack.length > 0) {
-      const tile = stack.pop()!;
-      neighborFn(tile, visit);
-    }
-
-    return result;
   }
 
   private removeOnDeath(): void {

@@ -38,6 +38,9 @@ const NEIGHBOR_SCRATCH: TileRef[] = [0, 0, 0, 0];
 
 export class AiAttackBehavior {
   private botAttackTroopsSent: number = 0;
+  // Rebuilt for each synchronous targeting operation to avoid TileSet iterator churn.
+  private readonly shoreScratch: TileRef[] = [];
+  private readonly targetShoreScratch: TileRef[] = [];
 
   constructor(
     private random: PseudoRandom,
@@ -126,9 +129,7 @@ export class AiAttackBehavior {
     }
 
     // Check if we have any shore tiles to launch from
-    const shore = Array.from(this.player.borderTiles()).filter((t) =>
-      this.game.isShore(t),
-    );
+    const shore = this.shoreTiles(this.player, this.shoreScratch);
     if (shore.length === 0) {
       return;
     }
@@ -621,10 +622,8 @@ export class AiAttackBehavior {
     }
 
     // Check if we have any shore tiles to launch from
-    const hasShore = Array.from(this.player.borderTiles()).some((t) =>
-      this.game.isShore(t),
-    );
-    if (!hasShore) return null;
+    const shoreTiles = this.shoreTiles(this.player, this.shoreScratch);
+    if (shoreTiles.length === 0) return null;
 
     const filteredPlayers = this.game.players().filter((p) => {
       if (p === this.player) return false;
@@ -660,12 +659,8 @@ export class AiAttackBehavior {
     for (const entry of sortedPlayers) {
       const closest = closestTwoTiles(
         this.game,
-        Array.from(this.player.borderTiles()).filter((t) =>
-          this.game.isShore(t),
-        ),
-        Array.from(entry.player.borderTiles()).filter((t) =>
-          this.game.isShore(t),
-        ),
+        shoreTiles,
+        this.shoreTiles(entry.player, this.targetShoreScratch),
       );
       if (closest === null) continue;
 
@@ -778,8 +773,11 @@ export class AiAttackBehavior {
   }
 
   private hasLandBorderWithTerraNullius(): boolean {
+    const neighbors = NEIGHBOR_SCRATCH;
     for (const border of this.player.borderTiles()) {
-      for (const neighbor of this.game.neighbors(border)) {
+      const count = this.game.neighbors4(border, neighbors);
+      for (let i = 0; i < count; i++) {
+        const neighbor = neighbors[i];
         if (
           this.game.isLand(neighbor) &&
           !this.game.isImpassable(neighbor) &&
@@ -808,9 +806,7 @@ export class AiAttackBehavior {
       [-1, 0],
       [1, 0],
     ];
-    const shores = Array.from(this.player.borderTiles()).filter((t) =>
-      this.game.isShore(t),
-    );
+    const shores = this.shoreTiles(this.player, this.shoreScratch);
 
     for (let i = 0; i < shores.length; i += 10) {
       const border = shores[i];
@@ -1025,8 +1021,8 @@ export class AiAttackBehavior {
 
     const closest = closestTwoTiles(
       this.game,
-      Array.from(this.player.borderTiles()).filter((t) => this.game.isShore(t)),
-      Array.from(target.borderTiles()).filter((t) => this.game.isShore(t)),
+      this.shoreTiles(this.player, this.shoreScratch),
+      this.shoreTiles(target, this.targetShoreScratch),
     );
     if (closest === null) {
       return false;
@@ -1048,6 +1044,15 @@ export class AiAttackBehavior {
       new TransportShipExecution(this.player, closest.y, troops),
     );
     return true;
+  }
+
+  /** Collects shore border tiles into a reusable buffer in insertion order. */
+  private shoreTiles(player: Player, out: TileRef[]): TileRef[] {
+    out.length = 0;
+    player.borderTiles().forEach((tile) => {
+      if (this.game.isShore(tile)) out.push(tile);
+    });
+    return out;
   }
 
   private calculateBotAttackTroops(target: Player, maxTroops: number): number {

@@ -141,20 +141,23 @@ export function getSpawnTiles(
   tile: TileRef,
   requireAllValid = false,
 ): TileRef[] | null {
-  const spawnTiles = Array.from(gm.bfs(tile, euclDistFN(tile, 4, true)));
+  const spawnTiles = gm.bfs(tile, euclDistFN(tile, 4, true));
 
   const isInvalid = (t: TileRef) =>
     gm.hasOwner(t) || !gm.isLand(t) || gm.isImpassable(t);
 
-  if (!requireAllValid) {
-    return spawnTiles.filter((t) => !isInvalid(t));
+  // bfs returns insertion order. Build the return array directly instead of
+  // materializing it and then allocating another filtered copy.
+  const validTiles: TileRef[] = [];
+  for (const spawnTile of spawnTiles) {
+    if (isInvalid(spawnTile)) {
+      if (requireAllValid) return null;
+      continue;
+    }
+    validTiles.push(spawnTile);
   }
 
-  if (spawnTiles.some(isInvalid)) {
-    return null;
-  }
-
-  return spawnTiles;
+  return validTiles;
 }
 
 export function closestTile(

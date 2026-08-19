@@ -45,28 +45,35 @@ export class FlatBinaryHeap {
 
   /** remove and return the lowest-priority tile (no per-call allocation) */
   dequeue(): TileRef {
-    if (this.len === 0) throw new Error("heap empty");
+    let len = this.len;
+    if (len === 0) throw new Error("heap empty");
 
-    const topTile = this.tiles[0];
+    const tiles = this.tiles;
+    const topTile = tiles[0];
+    if (--len === 0) {
+      this.len = 0;
+      return topTile;
+    }
 
-    const lastPri = this.pri[--this.len];
-    const lastTile = this.tiles[this.len];
+    const pri = this.pri;
+    const lastPri = pri[len];
+    const lastTile = tiles[len];
+    this.len = len;
 
-    /* sift-down */
+    /* sift-down; cache the parallel arrays and length for this hot loop. */
     let i = 0;
     while (true) {
       const left = (i << 1) + 1;
-      if (left >= this.len) break;
+      if (left >= len) break;
       const right = left + 1;
-      const child =
-        right < this.len && this.pri[right] < this.pri[left] ? right : left;
-      if (lastPri <= this.pri[child]) break;
-      this.pri[i] = this.pri[child];
-      this.tiles[i] = this.tiles[child];
+      const child = right < len && pri[right] < pri[left] ? right : left;
+      if (lastPri <= pri[child]) break;
+      pri[i] = pri[child];
+      tiles[i] = tiles[child];
       i = child;
     }
-    this.pri[i] = lastPri;
-    this.tiles[i] = lastTile;
+    pri[i] = lastPri;
+    tiles[i] = lastTile;
     return topTile;
   }
 

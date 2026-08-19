@@ -542,6 +542,15 @@ export class GameImpl implements Game {
     );
   }
 
+  /** Clears tick output for headless simulations without allocating packed arrays. */
+  discardPendingUpdates(): void {
+    this.tileUpdatePairs.length = 0;
+    this.motionPlanRecords.length = 0;
+    this.playerStatsQuads.length = 0;
+    this.attackTroopsQuads.length = 0;
+    this._nukeImpactQueue.length = 0;
+  }
+
   drainPackedTileUpdates(): Uint32Array {
     const pairs = this.tileUpdatePairs;
     const packed = new Uint32Array(pairs.length);

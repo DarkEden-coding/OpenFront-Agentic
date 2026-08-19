@@ -296,10 +296,8 @@ export class AttackExecution implements Execution {
       if (this.map.ownerID(tileToConquer) !== this.targetSmallID || !onBorder) {
         continue;
       }
-      if (
-        !this.map.isLand(tileToConquer) ||
-        this.map.isImpassable(tileToConquer)
-      ) {
+      const terrain = this.map.terrainType(tileToConquer);
+      if (terrain === TerrainType.Ocean || terrain === TerrainType.Impassable) {
         continue;
       }
       this.addNeighbors(tileToConquer);
@@ -337,29 +335,35 @@ export class AttackExecution implements Execution {
       throw new Error("Attack not initialized");
     }
 
-    const tickNow = this.mg.ticks(); // cache tick
+    const tickNow = this.mg.ticks();
+    const map = this.map;
+    const ownerSmallID = this.ownerSmallID;
+    const targetSmallID = this.targetSmallID;
+    const outer = this.nbuf;
+    const inner = this.nbuf2;
 
-    const numNeighbors = this.map.neighbors4(tile, this.nbuf);
+    const numNeighbors = map.neighbors4(tile, outer);
     for (let i = 0; i < numNeighbors; i++) {
-      const neighbor = this.nbuf[i];
+      const neighbor = outer[i];
+      const terrain = map.terrainType(neighbor);
       if (
-        this.map.isWater(neighbor) ||
-        this.map.isImpassable(neighbor) ||
-        this.map.ownerID(neighbor) !== this.targetSmallID
+        terrain === TerrainType.Ocean ||
+        terrain === TerrainType.Impassable ||
+        map.ownerID(neighbor) !== targetSmallID
       ) {
         continue;
       }
       this.attack.addBorderTile(neighbor);
       let numOwnedByMe = 0;
-      const numInner = this.map.neighbors4(neighbor, this.nbuf2);
+      const numInner = map.neighbors4(neighbor, inner);
       for (let j = 0; j < numInner; j++) {
-        if (this.map.ownerID(this.nbuf2[j]) === this.ownerSmallID) {
+        if (map.ownerID(inner[j]) === ownerSmallID) {
           numOwnedByMe++;
         }
       }
 
       let mag: number;
-      switch (this.map.terrainType(neighbor)) {
+      switch (terrain) {
         case TerrainType.Plains:
           mag = 1;
           break;

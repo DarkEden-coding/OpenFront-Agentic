@@ -1,9 +1,16 @@
+import { fork, type ChildProcess } from "child_process";
+import { once } from "events";
+import { availableParallelism } from "os";
 import path from "path";
 import { fileURLToPath } from "url";
 import { Config } from "../src/core/configuration/Config";
+import { DoomsdayClockExecution } from "../src/core/execution/DoomsdayClockExecution";
 import { Executor } from "../src/core/execution/ExecutionManager";
+import { RecomputeRailClusterExecution } from "../src/core/execution/RecomputeRailClusterExecution";
 import { SpawnExecution } from "../src/core/execution/SpawnExecution";
+import { SpawnTimerExecution } from "../src/core/execution/SpawnTimerExecution";
 import { getSpawnTiles } from "../src/core/execution/Util";
+import { WinCheckExecution } from "../src/core/execution/WinCheckExecution";
 import {
   Game,
   GameMode,
@@ -19,7 +26,6 @@ import {
   clearLoadedMaps,
   loadTerrainMap,
 } from "../src/core/game/TerrainMapLoader";
-import { GameRunner } from "../src/core/GameRunner";
 import { PseudoRandom } from "../src/core/PseudoRandom";
 import { GameConfig, GameStartInfo } from "../src/core/Schemas";
 import { simpleHash } from "../src/core/Util";
@@ -32,7 +38,12 @@ import {
   TICKS,
   type Scenario,
 } from "./config";
-import { CustomBotExecution, listBots, loadBot, type BotBrain } from "./execution";
+import {
+  CustomBotExecution,
+  listBots,
+  loadBot,
+  type BotBrain,
+} from "./execution";
 
 const PROJECT_ROOT = path.resolve(
   path.dirname(fileURLToPath(import.meta.url)),
@@ -57,7 +68,7 @@ type Snapshot = {
   allies: number;
 };
 
-type GameResult = {
+export type GameResult = {
   scenario: Scenario;
   outcome: "win" | "loss";
   rank: number;
@@ -81,7 +92,12 @@ function printTable(headers: string[], rows: string[][]): void {
     Math.max(h.length, ...rows.map((r) => r[i]?.length ?? 0)),
   );
   console.log(pad(headers, widths));
-  console.log(pad(widths.map((w) => "-".repeat(w)), widths));
+  console.log(
+    pad(
+      widths.map((w) => "-".repeat(w)),
+      widths,
+    ),
+  );
   for (const row of rows) console.log(pad(row, widths));
 }
 
@@ -125,9 +141,8 @@ function decideOutcome(game: Game): "win" | "loss" {
 
 function rankOf(game: Game, us: Player): number {
   return (
-    game
-      .players()
-      .filter((p) => p.numTilesOwned() > us.numTilesOwned()).length + 1
+    game.players().filter((p) => p.numTilesOwned() > us.numTilesOwned())
+      .length + 1
   );
 }
 
@@ -150,7 +165,11 @@ function findOpenSpawn(game: Game): number | undefined {
   for (let y = 6; y < game.height() - 6; y += step) {
     for (let x = 6; x < game.width() - 6; x += step) {
       const tile = game.ref(x, y);
-      if (!game.isLand(tile) || game.hasOwner(tile) || game.isImpassable(tile)) {
+      if (
+        !game.isLand(tile) ||
+        game.hasOwner(tile) ||
+        game.isImpassable(tile)
+      ) {
         continue;
       }
       const blob = getSpawnTiles(game.map(), tile, true);
@@ -165,7 +184,53 @@ function findOpenSpawn(game: Game): number | undefined {
   return best;
 }
 
-async function runGame(
+class HeadlessGameRunner {
+  constructor(
+    private game: Game,
+    private executor: Executor,
+  ) {}
+
+  /** Adds the same simulation executions as GameRunner without client output work. */
+  init(): void {
+    if (this.game.config().gameConfig().gameType !== GameType.Singleplayer) {
+      this.game.addExecution(new SpawnTimerExecution());
+    }
+    if (this.game.config().spawnNations()) {
+      this.game.addExecution(...this.executor.nationExecutions());
+    }
+    if (this.game.config().isRandomSpawn()) {
+      this.game.addExecution(...this.executor.spawnPlayers());
+    }
+    if (this.game.config().bots() > 0) {
+      this.game.addExecution(
+        ...this.executor.spawnTribes(this.game.config().bots()),
+      );
+    }
+    this.game.addExecution(new WinCheckExecution());
+    if (this.game.config().doomsdayClockConfig().enabled) {
+      this.game.addExecution(new DoomsdayClockExecution());
+    }
+    if (!this.game.config().isUnitDisabled(UnitType.Factory)) {
+      this.game.addExecution(
+        new RecomputeRailClusterExecution(this.game.railNetwork()),
+      );
+    }
+  }
+
+  /** Executes one simulation tick and discards output that Bot Lab never consumes. */
+  tick(): boolean {
+    try {
+      this.game.executeNextTick();
+      this.game.discardPendingUpdates();
+      return true;
+    } catch (error) {
+      console.error("headless game tick failed", error);
+      return false;
+    }
+  }
+}
+
+export async function runGame(
   scenario: Scenario,
   brain: BotBrain,
   verbose: boolean,
@@ -217,16 +282,9 @@ async function runGame(
     config,
     terrain.teamGameSpawnAreas,
   );
-  let fatal: string | undefined;
-  const runner = new GameRunner(
+  const runner = new HeadlessGameRunner(
     game,
     new Executor(game, scenario.seed, undefined),
-    (gu) => {
-      if ("errMsg" in (gu as object)) {
-        const err = gu as { errMsg: string; stack?: string };
-        fatal = `${err.errMsg}\n${err.stack ?? ""}`;
-      }
-    },
   );
   runner.init();
 
@@ -237,19 +295,20 @@ async function runGame(
   const track = new Set<string>([us.name()]);
   let turnNumber = 0;
   const runTick = (): boolean => {
-    runner.addTurn({ turnNumber: turnNumber++, intents: [] });
-    return runner.executeNextTick() && fatal === undefined;
+    turnNumber++;
+    return runner.tick();
   };
 
   const spawnAt = Math.max(0, game.config().numSpawnPhaseTurns() - 8);
   while (game.inSpawnPhase()) {
-    if (turnNumber >= MAX_SPAWN_TURNS) throw new Error("spawn phase did not end");
+    if (turnNumber >= MAX_SPAWN_TURNS)
+      throw new Error("spawn phase did not end");
     if (turnNumber === spawnAt && !us.hasSpawned()) {
       const spawnA = findOpenSpawn(game);
       if (spawnA === undefined) throw new Error("no land spawn for challenger");
       game.addExecution(new SpawnExecution(scenario.seed, us.info(), spawnA));
     }
-    if (!runTick()) throw new Error(`spawn failed: ${fatal}`);
+    if (!runTick()) throw new Error("spawn failed");
   }
   if (!us.hasSpawned()) throw new Error("challenger failed to spawn");
   for (const p of nationsOf(game)) track.add(p.name());
@@ -294,7 +353,10 @@ async function runGame(
           allies: 0,
         };
   });
-  const nationTiles = nationsOf(game).reduce((s, p) => s + p.numTilesOwned(), 0);
+  const nationTiles = nationsOf(game).reduce(
+    (s, p) => s + p.numTilesOwned(),
+    0,
+  );
   const botTiles = game
     .allPlayers()
     .filter((p) => p.type() === PlayerType.Bot)
@@ -333,9 +395,96 @@ function printGame(result: GameResult): void {
       String(s.warships),
     ]);
   printTable(
-    ["name", "alive", "tiles", "share", "troops", "ally", "city", "port", "fact", "ships"],
+    [
+      "name",
+      "alive",
+      "tiles",
+      "share",
+      "troops",
+      "ally",
+      "city",
+      "port",
+      "fact",
+      "ships",
+    ],
     rows,
   );
+}
+
+/** Resolves the requested process count, capped at the number of scenarios. */
+function workerCount(): number {
+  const arg = process.argv.find((a) => a.startsWith("--workers="));
+  const raw = arg?.slice("--workers=".length) ?? process.env.BOT_LAB_WORKERS;
+  if (process.argv.includes("--serial") || raw === "0") return 1;
+  if (raw !== undefined) {
+    if (!/^[1-9]\d*$/.test(raw)) {
+      throw new Error(`invalid worker count: ${raw}`);
+    }
+    const parsed = Number(raw);
+    if (!Number.isSafeInteger(parsed)) {
+      throw new Error(`invalid worker count: ${raw}`);
+    }
+    return Math.min(parsed, SCENARIOS.length);
+  }
+  return Math.max(1, Math.min(SCENARIOS.length, availableParallelism() - 1));
+}
+
+/** Runs scenarios in child processes while preserving configured result order. */
+async function runParallel(count: number): Promise<GameResult[]> {
+  const results = new Array<GameResult>(SCENARIOS.length);
+  const active = new Set<ChildProcess>();
+  let next = 0;
+  let stopping = false;
+
+  const runScenario = (index: number): Promise<void> =>
+    new Promise((resolve, reject) => {
+      let childError: Error | undefined;
+      const child = fork(fileURLToPath(import.meta.url), [], {
+        env: { ...process.env, BOT_LAB_SCENARIO: String(index) },
+        execArgv: process.execArgv,
+        stdio: ["ignore", "inherit", "inherit", "ipc"],
+      });
+      active.add(child);
+      child.once("message", (message) => {
+        results[index] = message as GameResult;
+      });
+      child.once("error", (error) => {
+        childError = error;
+      });
+      child.once("close", (code) => {
+        active.delete(child);
+        if (childError !== undefined) reject(childError);
+        else if (code === 0 && results[index] !== undefined) resolve();
+        else reject(new Error(`scenario ${index} worker exited ${code}`));
+      });
+    });
+
+  try {
+    await Promise.all(
+      Array.from({ length: count }, async () => {
+        while (!stopping && next < SCENARIOS.length) {
+          const index = next++;
+          try {
+            await runScenario(index);
+          } catch (error) {
+            stopping = true;
+            throw error;
+          }
+        }
+      }),
+    );
+  } catch (error) {
+    const children = [...active];
+    for (const child of children) child.kill();
+    await Promise.all(
+      children.map((child) =>
+        child.exitCode === null ? once(child, "close") : Promise.resolve(),
+      ),
+    );
+    throw error;
+  }
+
+  return results;
 }
 
 async function main(): Promise<void> {
@@ -344,16 +493,37 @@ async function main(): Promise<void> {
   const primary = await loadBot(BOT);
   if (primary === "stock") throw new Error("BOT must be a custom folder");
 
+  const workerScenario = process.env.BOT_LAB_SCENARIO;
+  if (workerScenario !== undefined) {
+    const result = await runGame(
+      SCENARIOS[Number(workerScenario)],
+      primary,
+      false,
+    );
+    process.send?.(result);
+    return;
+  }
+
+  const workers = workerCount();
   const verbose = SCENARIOS.length === 1;
   console.log(
-    `bot  ${BOT} vs Hard nations+tribes  ticks=${TICKS}  games=${SCENARIOS.length}`,
+    `bot  ${BOT} vs Hard nations+tribes  ticks=${TICKS}  games=${SCENARIOS.length}  workers=${workers}`,
   );
   console.log(`available: ${listBots().join(", ")}`);
 
-  const results: GameResult[] = [];
-  for (const scenario of SCENARIOS) {
-    const r = await runGame(scenario, primary, verbose);
-    results.push(r);
+  const suiteStart = performance.now();
+  const results =
+    workers === 1
+      ? await (async () => {
+          const serial: GameResult[] = [];
+          for (const scenario of SCENARIOS)
+            serial.push(await runGame(scenario, primary, verbose));
+          return serial;
+        })()
+      : await runParallel(workers);
+
+  for (const r of results) {
+    const scenario = r.scenario;
     const tps = r.gameTicks / (r.wallMs / 1000);
     const usSnap = r.end.find((s) => s.name === primary.name);
     const usEco = usSnap
@@ -368,13 +538,30 @@ async function main(): Promise<void> {
     if (verbose) printGame(r);
   }
 
+  const suiteMs = performance.now() - suiteStart;
+  const totalTicks = results.reduce((sum, r) => sum + r.gameTicks, 0);
+  console.log(
+    `\nsuite: ${totalTicks} ticks in ${(suiteMs / 1000).toFixed(2)}s wall ` +
+      `(${(totalTicks / (suiteMs / 1000)).toFixed(0)} aggregate ticks/s, ${workers} worker${workers === 1 ? "" : "s"})`,
+  );
+
   if (results.length > 1) {
     const wins = results.filter((r) => r.outcome === "win").length;
     console.log(
       `\n${wins}/${results.length} wins (${((wins / results.length) * 100).toFixed(0)}%)`,
     );
     printTable(
-      ["seed", "map", "n/b", "result", "rank", "tiles", "allies", "eco c/p/f/w", "ticks"],
+      [
+        "seed",
+        "map",
+        "n/b",
+        "result",
+        "rank",
+        "tiles",
+        "allies",
+        "eco c/p/f/w",
+        "ticks",
+      ],
       results.map((r) => {
         const usSnap = r.end.find((s) => s.name === primary.name);
         const eco = usSnap
