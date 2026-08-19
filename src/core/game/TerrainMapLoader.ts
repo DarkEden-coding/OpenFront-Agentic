@@ -16,6 +16,10 @@ export type TerrainMapData = {
 
 const loadedMaps = new Map<string, TerrainMapData>();
 
+export function clearLoadedMaps(): void {
+  loadedMaps.clear();
+}
+
 export interface MapMetadata {
   width: number;
   height: number;

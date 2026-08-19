@@ -24,6 +24,7 @@
   },
   "include": [
     "src/**/*",
+    "bot-lab/**/*",
     "resources/**/*",
     "proprietary/**/*",
     "generated/**/*",
